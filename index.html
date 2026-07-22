@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>timeProvider — browser example</title>
+		<style>
+			:root {
+				color-scheme: light dark;
+				--edge: color-mix(in srgb, currentColor 18%, transparent);
+				--muted: color-mix(in srgb, currentColor 60%, transparent);
+			}
+			body {
+				font: 15px/1.5 system-ui, sans-serif;
+				margin: 0 auto;
+				max-width: 46rem;
+				padding: 2rem 1.25rem 4rem;
+			}
+			h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
+			p { color: var(--muted); margin: 0 0 1.5rem; }
+			fieldset { border: 1px solid var(--edge); border-radius: 8px; margin: 0 0 1.25rem; padding: 1rem; }
+			legend { font-weight: 600; padding: 0 0.4rem; }
+			button { font: inherit; padding: 0.35rem 0.7rem; border: 1px solid var(--edge); border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+			button[aria-pressed='true'] { background: color-mix(in srgb, currentColor 12%, transparent); font-weight: 600; }
+			button:disabled { opacity: 0.4; cursor: not-allowed; }
+			.clock { font: 600 clamp(1.1rem, 4vw, 1.6rem) ui-monospace, monospace; overflow-x: auto; white-space: nowrap; }
+			.row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+			.note { font-size: 0.85rem; color: var(--muted); margin: 0.75rem 0 0; }
+			#status { font-size: 0.85rem; }
+			#log { font: 12px/1.6 ui-monospace, monospace; max-height: 11rem; overflow: auto; margin: 0; padding: 0; list-style: none; }
+			#log li { border-bottom: 1px solid var(--edge); padding: 0.15rem 0; }
+			#log li:last-child { border-bottom: 0; }
+		</style>
+	</head>
+	<body>
+		<h1>timeProvider in the browser</h1>
+		<p>The clock below is plain <code>new Date()</code>. Nothing on this page is written against the timeProvider API.</p>
+
+		<fieldset>
+			<legend>Mode</legend>
+			<div class="row">
+				<button id="mode-local" aria-pressed="false">Local</button>
+				<button id="mode-synced" aria-pressed="false" disabled>Synced via Service Worker</button>
+				<button id="mode-off" aria-pressed="true">Off</button>
+			</div>
+			<p class="note" id="status">Registering service worker…</p>
+		</fieldset>
+
+		<fieldset>
+			<legend>Clock</legend>
+			<div class="clock" id="clock">—</div>
+			<p class="note">
+				Rendered in <code>requestAnimationFrame</code>, which is patched too — its timestamp comes from the mock clock.
+				<span id="mode-note"></span>
+			</p>
+		</fieldset>
+
+		<fieldset>
+			<legend>Controls</legend>
+			<div class="row">
+				<button id="advance">advanceTime(+1 min)</button>
+				<button id="speed-1">1×</button>
+				<button id="speed-60">60×</button>
+				<button id="schedule">setTimeout(30s)</button>
+			</div>
+			<p class="note">In synced mode these drive the worker's clock, so every open tab jumps together.</p>
+		</fieldset>
+
+		<fieldset>
+			<legend>Callback log</legend>
+			<ul id="log"></ul>
+			<p class="note">Entries are written to this DOM node by the timer callbacks themselves — proof they run in the page, not the worker.</p>
+		</fieldset>
+
+		<script type="module" src="./page.js"></script>
+	</body>
+</html>

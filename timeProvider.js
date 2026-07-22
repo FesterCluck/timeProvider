@@ -1,77 +1,545 @@
-var globalContext = (typeof globalThis !== 'undefined' && globalThis) || (typeof window !== 'undefined' && window) || (typeof global !== 'undefined' && global);
-var setIntervalRef = globalContext ? globalContext.setInterval : setInterval;
-var clearIntervalRef = globalContext ? globalContext.clearInterval : clearInterval;
+const PATCHED = Symbol.for('timeProvider.patched');
+const ORIGINAL = Symbol.for('timeProvider.original');
 
-var OriginalDate = globalContext.Date;
-var datePatched = false;
+const OriginalDate = globalThis.Date;
+const OriginalSetTimeout = globalThis.setTimeout;
+const OriginalClearTimeout = globalThis.clearTimeout;
+const OriginalSetInterval = globalThis.setInterval;
+const OriginalClearInterval = globalThis.clearInterval;
+const OriginalSetImmediate = globalThis.setImmediate;
+const OriginalClearImmediate = globalThis.clearImmediate;
+const OriginalRAF = globalThis.requestAnimationFrame;
+const OriginalCAF = globalThis.cancelAnimationFrame;
+const OriginalPerformance = globalThis.performance;
+const OriginalPerformanceNow = OriginalPerformance ? OriginalPerformance.now : undefined;
 
-var OriginalSetTimeout = globalContext.setTimeout;
-var OriginalClearTimeout = globalContext.clearTimeout;
-var OriginalSetInterval = globalContext.setInterval;
-var OriginalClearInterval = globalContext.clearInterval;
+// The driver must never route through a patched global, or the fake clock feeds itself.
+const callSetInterval = (fn, ms) => OriginalSetInterval.call(globalThis, fn, ms);
+const callClearInterval = (id) => OriginalClearInterval.call(globalThis, id);
 
-var OriginalSetImmediate = globalContext.setImmediate;
-var OriginalClearImmediate = globalContext.clearImmediate;
+const DRIVER_INTERVAL_MS = 16;
+const TICK_INTERVAL_FAKE_MS = 1000;
+const FRAME_FAKE_MS = 16;
+const MAX_TIMERS_PER_DRAIN = 10000;
+const MAX_TICKS_PER_DRIVE = 1000;
 
-var OriginalRAF = globalContext.requestAnimationFrame;
-var OriginalCAF = globalContext.cancelAnimationFrame;
+const KIND_PRIORITY = { immediate: 0, timeout: 1, interval: 1, raf: 2 };
 
-var OriginalPerformance = globalContext.performance;
-var OriginalPerformanceNow = OriginalPerformance ? OriginalPerformance.now : undefined;
-var performancePatched = false;
-var mockPerformanceStartTime = 0;
+let active = false;
+let patches = {};
+let syncRole = false;
 
-var timers = {};
-var nextTimerId = 1;
-var timersPatched = false;
+let startDate = null;
+let anchorFake = 0;
+let anchorReal = 0;
+let speed = 1;
+let performanceOrigin = 0;
 
-var immediatePatched = false;
-var rafPatched = false;
+const timers = new Map();
+const tickFunctions = new Map();
+let nextTimerId = 1;
+let driverId = null;
+let nextTickFake = 0;
 
-
-function MockSetTimeout(callback, delay) {
-    var id = nextTimerId++;
-    timers[id] = {
-        callback: callback,
-        delay: delay,
-        isInterval: false,
-        isRAF: false,
-        mockExecutionTime: MockDate.now() + delay
-    };
-    return id;
+function realNow() {
+	return OriginalDate.now();
 }
 
-function MockSetInterval(callback, delay) {
-    var id = nextTimerId++;
-    timers[id] = {
-        callback: callback,
-        delay: delay,
-        isInterval: true,
-        isRAF: false,
-        mockExecutionTime: MockDate.now() + delay
-    };
-    return id;
+function now() {
+	return anchorFake + (realNow() - anchorReal) * speed;
 }
 
-function MockSetImmediate(callback) {
-    var id = nextTimerId++;
-    var immediateDelay = 1;
-    timers[id] = {
-        callback: callback,
-        delay: immediateDelay,
-        isInterval: false,
-        isRAF: false,
-        mockExecutionTime: MockDate.now() + immediateDelay
-    };
-    return id;
+function reanchor(fakeMs = now()) {
+	anchorFake = fakeMs;
+	anchorReal = realNow();
 }
 
-function MockRAF(callback) {
-    var id = nextTimerId++;
-    var frameDelay = 1;
-    timers[id] = {
-        callback: callback,
-        delay: frameDelay,
-        isInterval: false,
-        isRAF: true,
-        mockExecutionTime: MockDate.now() + frameDelay
+function clampSpeed(multiplier) {
+	const value = parseInt(multiplier, 10) || 1;
+	if (value > 1000) return 1000;
+	if (value <= 0) return 1;
+	return value;
+}
+
+function toDelay(delay) {
+	const value = Number(delay);
+	return Number.isFinite(value) ? value : 0;
+}
+
+function brand(mock, original) {
+	mock[PATCHED] = true;
+	mock[ORIGINAL] = original;
+	return mock;
+}
+
+// Callbacks must not be able to halt the drain, so surface throws the way a real timer would.
+function invoke(callback, args) {
+	try {
+		callback(...args);
+	} catch (error) {
+		queueMicrotask(() => {
+			throw error;
+		});
+	}
+}
+
+const MockDate = new Proxy(OriginalDate, {
+	construct(target, args, newTarget) {
+		if (args.length === 0) return Reflect.construct(target, [Math.floor(now())], newTarget);
+		return Reflect.construct(target, args, newTarget);
+	},
+	apply() {
+		return new OriginalDate(Math.floor(now())).toString();
+	},
+	get(target, prop, receiver) {
+		if (prop === 'now') return mockDateNow;
+		if (prop === PATCHED) return true;
+		if (prop === ORIGINAL) return OriginalDate;
+		return Reflect.get(target, prop, receiver);
+	}
+});
+
+const mockDateNow = brand(() => Math.floor(now()), OriginalDate.now);
+
+function schedule(kind, callback, delay, args) {
+	const id = nextTimerId++;
+	timers.set(id, { kind, callback, args, delay, dueFake: now() + delay, remote: false });
+	return id;
+}
+
+// A client owns the callback but not the clock, so the host schedules and messages back.
+function delegate(kind, callback, delay, args) {
+	const id = nextTimerId++;
+	timers.set(id, { kind, callback, args, delay, dueFake: Infinity, remote: true });
+	postToHost({ tp: 'schedule', id, kind, delay });
+	return id;
+}
+
+function scheduleOrDelegate(kind, callback, delay, args) {
+	if (typeof callback !== 'function') return 0;
+	if (syncRole === 'client') return delegate(kind, callback, delay, args);
+	return schedule(kind, callback, delay, args);
+}
+
+const mockSetTimeout = brand(function setTimeout(callback, delay = 0, ...args) {
+	return scheduleOrDelegate('timeout', callback, Math.max(0, toDelay(delay)), args);
+}, OriginalSetTimeout);
+
+const mockSetInterval = brand(function setInterval(callback, delay = 0, ...args) {
+	return scheduleOrDelegate('interval', callback, Math.max(1, toDelay(delay)), args);
+}, OriginalSetInterval);
+
+const mockSetImmediate = brand(function setImmediate(callback, ...args) {
+	return scheduleOrDelegate('immediate', callback, 0, args);
+}, OriginalSetImmediate);
+
+// Frames belong to the page, so this always stays local — only its timestamp is shared.
+const mockRAF = brand(function requestAnimationFrame(callback) {
+	if (typeof callback !== 'function') return 0;
+	return schedule('raf', callback, FRAME_FAKE_MS, []);
+}, OriginalRAF);
+
+function clearTimer(id) {
+	const timer = timers.get(id);
+	if (!timer) return;
+	if (timer.remote) postToHost({ tp: 'clear', id });
+	timers.delete(id);
+}
+
+const mockClearTimeout = brand(function clearTimeout(id) {
+	clearTimer(id);
+}, OriginalClearTimeout);
+
+const mockClearInterval = brand(function clearInterval(id) {
+	clearTimer(id);
+}, OriginalClearInterval);
+
+const mockClearImmediate = brand(function clearImmediate(id) {
+	clearTimer(id);
+}, OriginalClearImmediate);
+
+const mockCAF = brand(function cancelAnimationFrame(id) {
+	clearTimer(id);
+}, OriginalCAF);
+
+const mockPerformanceNow = brand(function performanceNow() {
+	return now() - performanceOrigin;
+}, OriginalPerformanceNow);
+
+function nextDue(limit) {
+	let bestId = null;
+	let best = null;
+	for (const [id, timer] of timers) {
+		if (timer.dueFake > limit) continue;
+		if (
+			best === null ||
+			timer.dueFake < best.dueFake ||
+			(timer.dueFake === best.dueFake &&
+				(KIND_PRIORITY[timer.kind] < KIND_PRIORITY[best.kind] ||
+					(KIND_PRIORITY[timer.kind] === KIND_PRIORITY[best.kind] && id < bestId)))
+		) {
+			bestId = id;
+			best = timer;
+		}
+	}
+	return best === null ? null : { id: bestId, timer: best };
+}
+
+function runDue() {
+	for (let drained = 0; drained < MAX_TIMERS_PER_DRAIN; drained++) {
+		const due = nextDue(now());
+		if (due === null) return;
+		const { id, timer } = due;
+		if (timer.kind === 'interval') timer.dueFake += timer.delay;
+		else timers.delete(id);
+		invoke(timer.callback, timer.kind === 'raf' ? [mockPerformanceNow()] : timer.args);
+	}
+}
+
+function runTickFunctions() {
+	for (const callback of tickFunctions.values()) invoke(callback, []);
+}
+
+function drive() {
+	runDue();
+	if (syncRole === 'client') return;
+	let fired = 0;
+	while (now() >= nextTickFake && fired < MAX_TICKS_PER_DRIVE) {
+		nextTickFake += TICK_INTERVAL_FAKE_MS;
+		fired++;
+		runTickFunctions();
+	}
+	// Only reachable if the driver was starved; drop the rest rather than flood.
+	if (now() >= nextTickFake) resetTickSchedule();
+}
+
+function resetTickSchedule() {
+	nextTickFake = now() + TICK_INTERVAL_FAKE_MS;
+}
+
+function startDriver() {
+	if (driverId !== null) return;
+	resetTickSchedule();
+	driverId = callSetInterval(drive, DRIVER_INTERVAL_MS);
+}
+
+function stopDriver() {
+	if (driverId === null) return;
+	callClearInterval(driverId);
+	driverId = null;
+}
+
+function applyPatches() {
+	if (patches.date) globalThis.Date = MockDate;
+	if (patches.timers) {
+		globalThis.setTimeout = mockSetTimeout;
+		globalThis.clearTimeout = mockClearTimeout;
+		globalThis.setInterval = mockSetInterval;
+		globalThis.clearInterval = mockClearInterval;
+	}
+	if (patches.immediate && OriginalSetImmediate) {
+		globalThis.setImmediate = mockSetImmediate;
+		globalThis.clearImmediate = mockClearImmediate;
+	}
+	if (patches.raf && OriginalRAF) {
+		globalThis.requestAnimationFrame = mockRAF;
+		globalThis.cancelAnimationFrame = mockCAF;
+	}
+	if (patches.performance && OriginalPerformanceNow) {
+		OriginalPerformance.now = mockPerformanceNow;
+	}
+}
+
+// Restore only what is still ours; if another library patched over us, its patch wins.
+function restore(target, key, mock, original) {
+	if (target[key] === mock) target[key] = original;
+}
+
+function removePatches() {
+	restore(globalThis, 'Date', MockDate, OriginalDate);
+	restore(globalThis, 'setTimeout', mockSetTimeout, OriginalSetTimeout);
+	restore(globalThis, 'clearTimeout', mockClearTimeout, OriginalClearTimeout);
+	restore(globalThis, 'setInterval', mockSetInterval, OriginalSetInterval);
+	restore(globalThis, 'clearInterval', mockClearInterval, OriginalClearInterval);
+	restore(globalThis, 'setImmediate', mockSetImmediate, OriginalSetImmediate);
+	restore(globalThis, 'clearImmediate', mockClearImmediate, OriginalClearImmediate);
+	restore(globalThis, 'requestAnimationFrame', mockRAF, OriginalRAF);
+	restore(globalThis, 'cancelAnimationFrame', mockCAF, OriginalCAF);
+	if (OriginalPerformance) restore(OriginalPerformance, 'now', mockPerformanceNow, OriginalPerformanceNow);
+}
+
+export function activate(setDate, multiplier, tickFunction, options = {}) {
+	if (active) deactivate();
+
+	const { sync = false, ...patchOptions } = options;
+	const requested = setDate instanceof OriginalDate ? setDate : new OriginalDate(setDate);
+	startDate = Number.isNaN(requested.getTime()) ? new OriginalDate(realNow()) : requested;
+
+	speed = clampSpeed(multiplier);
+	anchorFake = startDate.getTime();
+	anchorReal = realNow();
+	performanceOrigin = anchorFake;
+
+	patches = { date: true, timers: true, immediate: true, raf: true, performance: true, ...patchOptions };
+	syncRole = resolveSyncRole(sync);
+	active = true;
+
+	if (typeof tickFunction === 'function') tickFunctions.set('_main', tickFunction);
+
+	applyPatches();
+	startDriver();
+	startSync();
+
+	return getDate();
+}
+
+export function deactivate() {
+	if (!active) return;
+	stopSync();
+	stopDriver();
+	removePatches();
+	timers.clear();
+	tickFunctions.clear();
+	startDate = null;
+	speed = 1;
+	patches = {};
+	syncRole = false;
+	active = false;
+}
+
+export function isActive() {
+	return active;
+}
+
+export function getDate() {
+	return new OriginalDate(active ? Math.floor(now()) : realNow());
+}
+
+export function getStartDate() {
+	return startDate === null ? null : new OriginalDate(startDate.getTime());
+}
+
+export function getSpeed() {
+	return speed;
+}
+
+export function setSpeed(multiplier) {
+	if (syncRole === 'client') {
+		postToHost({ tp: 'speed', speed: multiplier });
+		return speed;
+	}
+	reanchor();
+	speed = clampSpeed(multiplier);
+	broadcastAnchor();
+	return speed;
+}
+
+export function advanceTime(ms) {
+	const amount = Math.max(0, toDelay(ms));
+	if (syncRole === 'client') {
+		postToHost({ tp: 'advance', ms: amount });
+		return getDate();
+	}
+	reanchor(now() + amount);
+	resetTickSchedule();
+	broadcastAnchor();
+	// Timers due inside the jump all fire; tick functions are not replayed across it.
+	runDue();
+	return getDate();
+}
+
+export function addTickFunction(name, callback) {
+	if (typeof callback !== 'function') return;
+	tickFunctions.set(name, callback);
+	if (syncRole === 'client') postToHost({ tp: 'tick-register', name });
+}
+
+export function removeTickFunction(name) {
+	tickFunctions.delete(name);
+	if (syncRole === 'client') postToHost({ tp: 'tick-remove', name });
+}
+
+/* ---------------------------------------------------------------------------
+ * Shared clock across a domain.
+ *
+ * Date.now() must answer synchronously and postMessage cannot, so a client
+ * never asks the host for the time. It receives the host's anchor and
+ * extrapolates locally: every scope shares one real clock, so the fake time
+ * derived from {anchorFake, anchorReal, speed} is exact between changes.
+ * Only advanceTime/setSpeed/activate/deactivate need to propagate.
+ *
+ * Symbols cannot cross a postMessage boundary (structured clone throws
+ * DataCloneError), so this protocol is string- and number-keyed throughout.
+ * ------------------------------------------------------------------------ */
+
+const remoteTimers = new Map();
+
+function isServiceWorkerScope() {
+	return typeof ServiceWorkerGlobalScope !== 'undefined' && globalThis instanceof ServiceWorkerGlobalScope;
+}
+
+function serviceWorkerContainer() {
+	return typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+}
+
+function resolveSyncRole(sync) {
+	if (!sync) return false;
+	const role = sync === 'auto' ? (isServiceWorkerScope() ? 'host' : 'client') : sync;
+	if (role === 'host' && !isServiceWorkerScope()) {
+		throw new Error("timeProvider: sync 'host' requires a ServiceWorkerGlobalScope");
+	}
+	if (role === 'client' && !serviceWorkerContainer()) {
+		throw new Error("timeProvider: sync 'client' requires navigator.serviceWorker");
+	}
+	return role;
+}
+
+function clockPayload() {
+	return {
+		anchorFake,
+		anchorReal,
+		speed,
+		performanceOrigin,
+		startDate: startDate === null ? null : startDate.getTime()
+	};
+}
+
+// Every host message carries the anchor. clients.matchAll() resolves a promise, so a
+// broadcast always lands after the synchronous drain that fired the callbacks — a client
+// would otherwise run them against a clock one message out of date.
+function hostMessage(message) {
+	return { ...message, clock: clockPayload() };
+}
+
+function broadcastAnchor() {
+	if (syncRole !== 'host') return;
+	globalThis.clients.matchAll({ includeUncontrolled: true }).then((list) => {
+		for (const client of list) client.postMessage(hostMessage({ tp: 'clock' }));
+	});
+}
+
+function postToHost(message) {
+	const container = serviceWorkerContainer();
+	if (container && container.controller) container.controller.postMessage(message);
+}
+
+function clientKey(clientId, remoteId) {
+	return `${clientId}:${remoteId}`;
+}
+
+function onHostMessage(event) {
+	const message = event.data;
+	if (!message || typeof message.tp !== 'string') return;
+	const client = event.source;
+
+	switch (message.tp) {
+		case 'hello':
+			client.postMessage(hostMessage({ tp: 'clock' }));
+			break;
+		case 'schedule': {
+			const key = clientKey(client.id, message.id);
+			const localId = schedule(
+				message.kind,
+				() => client.postMessage(hostMessage({ tp: 'fire', id: message.id })),
+				message.delay,
+				[]
+			);
+			remoteTimers.set(key, localId);
+			break;
+		}
+		case 'clear': {
+			const key = clientKey(client.id, message.id);
+			clearTimer(remoteTimers.get(key));
+			remoteTimers.delete(key);
+			break;
+		}
+		case 'tick-register':
+			tickFunctions.set(clientKey(client.id, message.name), () =>
+				client.postMessage(hostMessage({ tp: 'tick', name: message.name }))
+			);
+			break;
+		case 'tick-remove':
+			tickFunctions.delete(clientKey(client.id, message.name));
+			break;
+		case 'advance':
+			advanceTime(message.ms);
+			break;
+		case 'speed':
+			setSpeed(message.speed);
+			break;
+	}
+}
+
+function applyClock(clock) {
+	anchorFake = clock.anchorFake;
+	anchorReal = clock.anchorReal;
+	speed = clock.speed;
+	performanceOrigin = clock.performanceOrigin;
+	startDate = clock.startDate === null ? null : new OriginalDate(clock.startDate);
+}
+
+function onClientMessage(event) {
+	const message = event.data;
+	if (!message || typeof message.tp !== 'string') return;
+
+	// Adopt the anchor before dispatching, so a callback never runs on a stale clock.
+	if (message.clock) applyClock(message.clock);
+
+	if (message.tp === 'clock') return;
+	if (message.tp === 'fire') {
+		const timer = timers.get(message.id);
+		if (!timer) return;
+		if (timer.kind !== 'interval') timers.delete(message.id);
+		invoke(timer.callback, timer.args);
+		return;
+	}
+	if (message.tp === 'tick') {
+		const callback = tickFunctions.get(message.name);
+		if (callback) invoke(callback, []);
+	}
+}
+
+function sayHello() {
+	postToHost({ tp: 'hello' });
+}
+
+function startSync() {
+	if (syncRole === 'host') {
+		globalThis.addEventListener('message', onHostMessage);
+		broadcastAnchor();
+	}
+	if (syncRole === 'client') {
+		const container = serviceWorkerContainer();
+		container.addEventListener('message', onClientMessage);
+		// The worker is terminated when idle; re-sync whenever it or the page comes back.
+		container.addEventListener('controllerchange', sayHello);
+		if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sayHello);
+		sayHello();
+	}
+}
+
+function stopSync() {
+	if (syncRole === 'host') {
+		globalThis.removeEventListener('message', onHostMessage);
+		remoteTimers.clear();
+	}
+	if (syncRole === 'client') {
+		const container = serviceWorkerContainer();
+		container.removeEventListener('message', onClientMessage);
+		container.removeEventListener('controllerchange', sayHello);
+		if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sayHello);
+	}
+}
+
+export default {
+	activate,
+	deactivate,
+	isActive,
+	getDate,
+	getStartDate,
+	getSpeed,
+	setSpeed,
+	advanceTime,
+	addTickFunction,
+	removeTickFunction
+};
