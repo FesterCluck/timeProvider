@@ -1,4 +1,4 @@
-import timeProvider from './timeProvider.js';
+import timeProvider from '../../timeProvider.js';
 
 const el = (id) => document.getElementById(id);
 const clock = el('clock');

@@ -6,7 +6,7 @@
   "main": "timeProvider.js",
   "license": "MIT",
   "scripts": {
-    "start": "node server.js",
-    "example": "node app.js"
+    "start": "node examples/server.js",
+    "example": "node examples/node.js"
   }
 }

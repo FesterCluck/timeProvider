@@ -1,4 +1,4 @@
-import timeProvider from './timeProvider.js';
+import timeProvider from '../../timeProvider.js';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));

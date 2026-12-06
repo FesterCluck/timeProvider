@@ -1,165 +1,187 @@
-timeProvider
-============
+# timeProvider
 
-timeProvider mocks the clock. When activated it replaces the global time APIs, so
-code that was never written against this library — anything calling `new Date()`,
-`setTimeout`, or `performance.now()` — sees the time you chose.
+Mock JavaScript time without requiring application code to use a custom clock. When active, `timeProvider` replaces selected global time APIs so normal calls such as `new Date()`, `Date.now()`, `setTimeout()`, and `performance.now()` use a controllable clock.
+
+Use it for demos, simulations, and tests that need a known start date, accelerated time, or deterministic time travel.
+
+## Features
+
+- Start at any valid `Date` or date string.
+- Run from greater than `0` through `1000` times real time; fractional speeds work.
+- Jump forward with `advanceTime()` and synchronously run due timers.
+- Mock `Date`, timers, Node immediates, browser animation frames, and `performance.now()`.
+- Restore native globals with `deactivate()`.
+- Optionally share a browser clock between controlled tabs through a Service Worker.
+
+## Installation
+
+This repository is an ES module. Import it directly from the local source, or package it in your application’s usual module workflow.
+
+```js
+import timeProvider from './timeProvider.js';
+// or: import { activate, advanceTime, deactivate } from './timeProvider.js';
+```
+
+## Quick start
+
+Activate as early as possible. Native timers, `Date` instances, and performance marks created before activation are not adopted.
 
 ```js
 import timeProvider from './timeProvider.js';
 
 timeProvider.activate('2014-06-07T00:00:00Z', 60);
 
-new Date();   // 2014-06-07T00:00:00.000Z
-Date.now();   // 1402099200000
+new Date(); // 2014-06-07T00:00:00.000Z
+Date.now(); // 1402099200000
+
+setTimeout(() => console.log(new Date().toISOString()), 60_000);
+// At 60×, this fires after about one real second.
 ```
 
-Activate as early as you can. Timers, `Date` instances, and `performance` marks
-created beforehand are not adopted.
+Call `deactivate()` in test teardown or when mock time is no longer needed.
 
-### What gets patched
+```js
+timeProvider.deactivate();
+```
 
-| API | Notes |
+## Clock behavior
+
+The supplied date is an anchor. Mock time advances continuously from it:
+
+```text
+mock time = anchor time + real elapsed time × speed
+```
+
+At the default speed of `1`, mock time follows real time. At `60`, one real second equals one fake minute. Changing speed preserves the current fake time and pending timers’ fake-time deadlines.
+
+```js
+timeProvider.activate('2024-01-01T00:00:00Z');
+timeProvider.setSpeed(0.5); // half speed
+timeProvider.setSpeed(60);  // sixty times speed
+```
+
+### Time travel
+
+`advanceTime(milliseconds)` moves the mock clock forward immediately and runs all timers due during that jump.
+
+```js
+timeProvider.activate('2024-01-01T00:00:00Z');
+setTimeout(() => console.log('one hour later'), 3_600_000);
+timeProvider.advanceTime(3_600_000); // logs immediately
+```
+
+Intervals run once per elapsed fake interval. Tick functions are not replayed across a jump; they resume from the new time.
+
+## Mocked APIs
+
+All available APIs are patched by default.
+
+| API | Environment | Behavior |
+| --- | --- | --- |
+| `Date`, `Date.now()` | Browser and Node.js | Uses mock time; `Date.parse`, `Date.UTC`, and `instanceof Date` continue to work. |
+| `setTimeout`, `clearTimeout` | Browser and Node.js | Schedules against fake time. |
+| `setInterval`, `clearInterval` | Browser and Node.js | Repeats on a fake-time interval. |
+| `setImmediate`, `clearImmediate` | Node.js | Schedules against fake time. |
+| `requestAnimationFrame`, `cancelAnimationFrame` | Browser | Uses fake time; callback timestamps use mocked `performance.now()`. |
+| `performance.now()` | Where writable | Fake milliseconds elapsed since activation. |
+
+Mocks can be detected or unwrapped using registry symbols:
+
+```js
+Date[Symbol.for('timeProvider.patched')];  // true
+Date[Symbol.for('timeProvider.original')]; // native Date constructor
+```
+
+## API reference
+
+### `activate(setDate, speed?, tickFunction?, options?)`
+
+Starts the clock and patches configured globals. `setDate` accepts a `Date` or any value accepted by `new Date()`; invalid input falls back to real time. `speed` defaults to `1` and accepts finite values greater than `0` through `1000`. `tickFunction`, if supplied, runs once per fake second during normal clock movement. Returns the initial mocked `Date`.
+
+### `deactivate()`
+
+Restores native globals, cancels mock timers, removes tick functions, and stops the clock. It is safe to call when inactive.
+
+### `getDate()` and `getStartDate()`
+
+`getDate()` returns current mock time while active (real time otherwise). `getStartDate()` returns a copy of the activation date, or `null` while inactive.
+
+### `setSpeed(speed)` and `getSpeed()`
+
+Updates or returns the acceleration multiplier. Pending timers keep their fake due time and are re-armed at the new real-time delay.
+
+### `advanceTime(milliseconds)`
+
+Moves forward by non-negative fake milliseconds, runs due timers, and returns the resulting `Date`.
+
+### `addTickFunction(name, callback)` and `removeTickFunction(name)`
+
+Registers or removes a named callback that runs once per fake second. Reusing a name replaces its callback.
+
+### `isActive()`
+
+Returns whether this module currently owns active patches.
+
+## Options
+
+All patching options default to `true`; set an option to `false` to leave its native API unchanged.
+
+```js
+timeProvider.activate('2024-01-01T00:00:00Z', 1, undefined, {
+  date: true,
+  timers: true,
+  immediate: true,
+  raf: false,
+  performance: false
+});
+```
+
+| Option | Controls |
 | --- | --- |
-| `Date`, `Date.now` | via `Proxy`, so `instanceof`, `Date.parse`, `Date.UTC` and `Date()` all still behave |
-| `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` | fire on the mock clock |
-| `setImmediate`, `clearImmediate` | Node only |
-| `requestAnimationFrame`, `cancelAnimationFrame` | browser only |
-| `performance.now` | fake ms since activation |
+| `date` | `Date` and `Date.now()` |
+| `timers` | Timeout and interval APIs |
+| `immediate` | Node.js immediate APIs |
+| `raf` | Browser animation-frame APIs |
+| `performance` | `performance.now()` |
+| `sync` | Service Worker synchronization |
 
-Each is opt-out through the `options` argument, and all default to `true`:
+## Examples
+
+Runnable examples are in [`examples/`](./examples):
+
+- `examples/node.js` is a Node.js walkthrough of activation, time travel, acceleration, ticks, and cleanup.
+- `examples/browser/` is a local browser demo with optional Service Worker synchronization.
+
+Run them from the repository root:
+
+```sh
+npm run example       # Node.js example
+npm start             # browser demo at http://localhost:8080
+```
+
+## Shared browser clock
+
+The browser example can share one clock across controlled tabs. A Service Worker owns the anchor; each page receives that anchor and extrapolates time locally, keeping `Date.now()` synchronous.
 
 ```js
-timeProvider.activate(date, speed, tickFn, { raf: false, performance: false });
+// examples/browser/sw.js
+timeProvider.activate('2014-06-07T00:00:00Z', 1, undefined, { sync: 'host' });
+
+// page code
+timeProvider.activate('2014-06-07T00:00:00Z', 1, undefined, { sync: 'client' });
 ```
 
-`deactivate()` restores every one of them to its original implementation.
+Timer callbacks still run in the page that registered them; only registrations and clock state cross the worker boundary.
 
-### Moving the clock
+### Synchronization limits
 
-Two ways, usable together.
+- Module Service Workers are unsupported in Firefox; the example falls back to local mode if registration fails.
+- Browsers can terminate idle Service Workers. The supplied worker restarts at its configured start date, and pending worker-owned timers do not survive termination.
+- A page may be briefly behind immediately after another tab changes speed or advances time, until it receives the new anchor.
+- `requestAnimationFrame` remains page-local; only its timestamp is shared.
 
-**Acceleration.** The second argument to `activate` is a multiplier (`0 < x <= 1000`),
-also settable with `setSpeed(x)`. At 60×, one real second is one fake minute, and
-timers scheduled for a fake minute out fire a real second later.
+## Notes
 
-**Time travel.** `advanceTime(ms)` jumps the clock instantly and synchronously fires
-every timer that came due inside the jump — no waiting.
-
-```js
-setTimeout(() => console.log('an hour later'), 3600_000);
-timeProvider.advanceTime(3600_000);   // fires now
-```
-
-Tick functions are *not* replayed across a jump: `advanceTime(86400_000)` would
-otherwise queue 86,400 calls. They resume from the new time.
-
-### API
-
-| | |
-| --- | --- |
-| `activate(setDate, speed, tickFn, options)` | patch the globals; an unparseable `setDate` falls back to now |
-| `deactivate()` | restore the globals, drop pending mock timers |
-| `getDate()` / `getStartDate()` | current mock time / the date passed to `activate` |
-| `setSpeed(x)` / `getSpeed()` | acceleration multiplier |
-| `advanceTime(ms)` | jump the clock, firing anything due |
-| `addTickFunction(name, fn)` / `removeTickFunction(name)` | run `fn` once per fake second |
-| `isActive()` | whether the globals are currently patched |
-
-Available as named exports and as a default object.
-
-### Detecting the patch
-
-Each mock is branded with registry symbols, so the patch is detectable and the
-original recoverable from anywhere in the realm — including from code that never
-imported this module:
-
-```js
-Date[Symbol.for('timeProvider.patched')];   // true
-Date[Symbol.for('timeProvider.original')];  // the native Date
-```
-
-Symbol-keyed properties stay out of `Object.keys`, `JSON.stringify`, and `for...in`,
-so nothing that serializes a patched global picks them up.
-
-Examples
---------
-
-### Node
-
-```
-npm run example
-```
-
-`app.js` activates the clock, shows the plain globals reporting 2014, fires a
-one-minute timeout instantly with `advanceTime`, then lets the accelerated clock run.
-
-### Browser: one clock for the whole domain
-
-```
-npm start        # http://localhost:8080
-```
-
-`index.html` runs in two modes. **Local** patches that tab's globals, and each tab
-keeps its own clock. **Synced** makes a Service Worker the clock authority for every
-page it controls: advance time in one tab and every other tab jumps with it.
-
-Service Workers need a secure context, so the example is served over `localhost`
-rather than opened from disk.
-
-#### How the sync works
-
-A Service Worker has its own global scope — patching `Date` inside `sw.js` does
-nothing to a page's `Date`. And `Date.now()` must answer synchronously while
-`postMessage` cannot, so a page can never ask the worker for the time per call.
-
-What makes it work is that the clock is an anchor, not a counter:
-
-```
-now() = anchorFake + (realNow - anchorReal) × speed
-```
-
-The worker owns `{anchorFake, anchorReal, speed}` and broadcasts it. Every scope
-shares one *real* clock, so a page holding that anchor extrapolates the shared time
-exactly, with no polling and no drift. Only discrete changes — `advanceTime`,
-`setSpeed`, activation — have to propagate, and only those have a window of skew.
-
-Callbacks never leave the page. They close over DOM state and cannot be cloned across
-the boundary anyway, so a synced page keeps the function locally and sends only a
-registration:
-
-```
-page                                     sw.js (host)
-─────────────────────────────────────────────────────────────────
-setTimeout(cb, 60000)
-  pending.set(id, cb)
-  post {tp:'schedule', id, delay}  ──→   schedules a mock timer
-  returns id            (synchronously)
-                        ←── {tp:'fire', id, clock}
-  cb()  ← runs here, in page scope
-```
-
-Every host message carries the current anchor, because `clients.matchAll()` resolves
-a promise — a separate broadcast would always arrive *after* the synchronous drain
-that fired the callback, and the callback would read a clock one message out of date.
-
-`requestAnimationFrame` is never routed to the worker: frames belong to the page.
-Only its timestamp comes from the shared clock.
-
-Symbols cannot cross a `postMessage` boundary — structured clone throws
-`DataCloneError`, and `Symbol.for()` resolves per-realm — so the protocol is
-string- and number-keyed throughout. Symbols are used *within* each realm, for the
-branding above.
-
-#### Limits
-
-- **Module Service Workers are unsupported in Firefox** (Chrome/Edge 91+, Safari 16.4+).
-  The page detects the failed registration and falls back to local mode. Supporting
-  Firefox would mean shipping a classic-worker build.
-- **The browser terminates an idle worker**, taking pending timers with it, and
-  re-running `sw.js` resets the shared clock to its start date. Pages re-sync when
-  the worker returns; a long `setTimeout` registered before a termination will not fire.
-- A synced page reads the anchor it last received, so a tab that was asleep during an
-  `advanceTime` is momentarily behind until the next message reaches it.
-- `SharedArrayBuffer` + `Atomics` would remove that skew entirely by making the anchor
-  shared memory, at the cost of requiring COOP/COEP cross-origin isolation.
+- This library changes process/page globals. Coordinate activation order if another clock-mocking library is in the same realm.
+- `deactivate()` restores a global only if `timeProvider` still owns that patch, so it does not overwrite a later patch from another library.
+- Native timer resolution still applies; extremely short real-time waits depend on the host runtime’s timer granularity.

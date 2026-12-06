@@ -12,15 +12,14 @@ const OriginalRAF = globalThis.requestAnimationFrame;
 const OriginalCAF = globalThis.cancelAnimationFrame;
 const OriginalPerformance = globalThis.performance;
 const OriginalPerformanceNow = OriginalPerformance ? OriginalPerformance.now : undefined;
+const OriginalDatePrototypeConstructor = OriginalDate.prototype.constructor;
 
 // The driver must never route through a patched global, or the fake clock feeds itself.
-const callSetInterval = (fn, ms) => OriginalSetInterval.call(globalThis, fn, ms);
-const callClearInterval = (id) => OriginalClearInterval.call(globalThis, id);
+const callSetTimeout = (fn, ms) => OriginalSetTimeout.call(globalThis, fn, ms);
+const callClearTimeout = (id) => OriginalClearTimeout.call(globalThis, id);
 
-const DRIVER_INTERVAL_MS = 16;
 const TICK_INTERVAL_FAKE_MS = 1000;
 const FRAME_FAKE_MS = 16;
-const MAX_TIMERS_PER_DRAIN = 10000;
 const MAX_TICKS_PER_DRIVE = 1000;
 
 const KIND_PRIORITY = { immediate: 0, timeout: 1, interval: 1, raf: 2 };
@@ -40,6 +39,7 @@ const tickFunctions = new Map();
 let nextTimerId = 1;
 let driverId = null;
 let nextTickFake = 0;
+let driving = false;
 
 function realNow() {
 	return OriginalDate.now();
@@ -55,7 +55,8 @@ function reanchor(fakeMs = now()) {
 }
 
 function clampSpeed(multiplier) {
-	const value = parseInt(multiplier, 10) || 1;
+	const value = Number(multiplier);
+	if (!Number.isFinite(value)) return 1;
 	if (value > 1000) return 1000;
 	if (value <= 0) return 1;
 	return value;
@@ -104,6 +105,7 @@ const mockDateNow = brand(() => Math.floor(now()), OriginalDate.now);
 function schedule(kind, callback, delay, args) {
 	const id = nextTimerId++;
 	timers.set(id, { kind, callback, args, delay, dueFake: now() + delay, remote: false });
+	rescheduleDriver();
 	return id;
 }
 
@@ -144,6 +146,7 @@ function clearTimer(id) {
 	if (!timer) return;
 	if (timer.remote) postToHost({ tp: 'clear', id });
 	timers.delete(id);
+	rescheduleDriver();
 }
 
 const mockClearTimeout = brand(function clearTimeout(id) {
@@ -186,7 +189,7 @@ function nextDue(limit) {
 }
 
 function runDue() {
-	for (let drained = 0; drained < MAX_TIMERS_PER_DRAIN; drained++) {
+	for (;;) {
 		const due = nextDue(now());
 		if (due === null) return;
 		const { id, timer } = due;
@@ -201,16 +204,21 @@ function runTickFunctions() {
 }
 
 function drive() {
+	driverId = null;
+	driving = true;
 	runDue();
-	if (syncRole === 'client') return;
-	let fired = 0;
-	while (now() >= nextTickFake && fired < MAX_TICKS_PER_DRIVE) {
-		nextTickFake += TICK_INTERVAL_FAKE_MS;
-		fired++;
-		runTickFunctions();
+	if (syncRole !== 'client') {
+		let fired = 0;
+		while (now() >= nextTickFake && fired < MAX_TICKS_PER_DRIVE) {
+			nextTickFake += TICK_INTERVAL_FAKE_MS;
+			fired++;
+			runTickFunctions();
+		}
+		// Only reachable if the driver was starved; drop the rest rather than flood.
+		if (now() >= nextTickFake) resetTickSchedule();
 	}
-	// Only reachable if the driver was starved; drop the rest rather than flood.
-	if (now() >= nextTickFake) resetTickSchedule();
+	driving = false;
+	scheduleDriver();
 }
 
 function resetTickSchedule() {
@@ -218,19 +226,47 @@ function resetTickSchedule() {
 }
 
 function startDriver() {
-	if (driverId !== null) return;
 	resetTickSchedule();
-	driverId = callSetInterval(drive, DRIVER_INTERVAL_MS);
+	scheduleDriver();
 }
 
 function stopDriver() {
 	if (driverId === null) return;
-	callClearInterval(driverId);
+	callClearTimeout(driverId);
 	driverId = null;
 }
 
+function nextDriverDeadline() {
+	let deadline = Infinity;
+	for (const timer of timers.values()) {
+		if (!timer.remote && timer.dueFake < deadline) deadline = timer.dueFake;
+	}
+	if (syncRole !== 'client' && tickFunctions.size > 0 && nextTickFake < deadline) {
+		deadline = nextTickFake;
+	}
+	return deadline;
+}
+
+function scheduleDriver() {
+	stopDriver();
+	if (!active) return;
+	const deadline = nextDriverDeadline();
+	if (deadline === Infinity) return;
+	const fakeDelay = Math.max(0, deadline - now());
+	// Native timers cap long delays; re-arm at the cap until the mock deadline arrives.
+	const realDelay = Math.min(0x7fffffff, fakeDelay / speed);
+	driverId = callSetTimeout(drive, realDelay);
+}
+
+function rescheduleDriver() {
+	if (active && !driving) scheduleDriver();
+}
+
 function applyPatches() {
-	if (patches.date) globalThis.Date = MockDate;
+	if (patches.date) {
+		globalThis.Date = MockDate;
+		OriginalDate.prototype.constructor = MockDate;
+	}
 	if (patches.timers) {
 		globalThis.setTimeout = mockSetTimeout;
 		globalThis.clearTimeout = mockClearTimeout;
@@ -257,6 +293,7 @@ function restore(target, key, mock, original) {
 
 function removePatches() {
 	restore(globalThis, 'Date', MockDate, OriginalDate);
+	restore(OriginalDate.prototype, 'constructor', MockDate, OriginalDatePrototypeConstructor);
 	restore(globalThis, 'setTimeout', mockSetTimeout, OriginalSetTimeout);
 	restore(globalThis, 'clearTimeout', mockClearTimeout, OriginalClearTimeout);
 	restore(globalThis, 'setInterval', mockSetInterval, OriginalSetInterval);
@@ -289,6 +326,7 @@ export function activate(setDate, multiplier, tickFunction, options = {}) {
 	applyPatches();
 	startDriver();
 	startSync();
+	if (syncRole === 'client' && tickFunctions.has('_main')) postToHost({ tp: 'tick-register', name: '_main' });
 
 	return getDate();
 }
@@ -330,6 +368,7 @@ export function setSpeed(multiplier) {
 	}
 	reanchor();
 	speed = clampSpeed(multiplier);
+	rescheduleDriver();
 	broadcastAnchor();
 	return speed;
 }
@@ -344,19 +383,26 @@ export function advanceTime(ms) {
 	resetTickSchedule();
 	broadcastAnchor();
 	// Timers due inside the jump all fire; tick functions are not replayed across it.
+	driving = true;
 	runDue();
+	driving = false;
+	scheduleDriver();
 	return getDate();
 }
 
 export function addTickFunction(name, callback) {
 	if (typeof callback !== 'function') return;
+	const wasEmpty = tickFunctions.size === 0;
 	tickFunctions.set(name, callback);
+	if (wasEmpty && active) resetTickSchedule();
 	if (syncRole === 'client') postToHost({ tp: 'tick-register', name });
+	rescheduleDriver();
 }
 
 export function removeTickFunction(name) {
 	tickFunctions.delete(name);
 	if (syncRole === 'client') postToHost({ tp: 'tick-remove', name });
+	rescheduleDriver();
 }
 
 /* ---------------------------------------------------------------------------
@@ -438,9 +484,13 @@ function onHostMessage(event) {
 			break;
 		case 'schedule': {
 			const key = clientKey(client.id, message.id);
-			const localId = schedule(
+			let localId;
+			localId = schedule(
 				message.kind,
-				() => client.postMessage(hostMessage({ tp: 'fire', id: message.id })),
+				() => {
+					if (message.kind !== 'interval') remoteTimers.delete(key);
+					client.postMessage(hostMessage({ tp: 'fire', id: message.id }));
+				},
 				message.delay,
 				[]
 			);
@@ -525,6 +575,10 @@ function stopSync() {
 	}
 	if (syncRole === 'client') {
 		const container = serviceWorkerContainer();
+		for (const [id, timer] of timers) {
+			if (timer.remote) postToHost({ tp: 'clear', id });
+		}
+		for (const name of tickFunctions.keys()) postToHost({ tp: 'tick-remove', name });
 		container.removeEventListener('message', onClientMessage);
 		container.removeEventListener('controllerchange', sayHello);
 		if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sayHello);

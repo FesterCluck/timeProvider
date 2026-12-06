@@ -1,4 +1,4 @@
-import timeProvider from './timeProvider.js';
+import timeProvider from '../timeProvider.js';
 
 const stamp = (label, value) => console.log(label.padEnd(22), value);
 

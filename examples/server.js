@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 
-const root = import.meta.dirname;
+const root = join(import.meta.dirname, 'browser');
 const port = Number(process.env.PORT) || 8080;
 
 const contentTypes = {
