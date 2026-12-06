@@ -1,0 +1,12 @@
+{
+  "name": "timeprovider",
+  "version": "2.0.0",
+  "description": "Mock the global clock: Date, timers, and performance.now, optionally shared across a domain by a Service Worker.",
+  "type": "module",
+  "main": "timeProvider.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.js",
+    "example": "node app.js"
+  }
+}
