@@ -9,7 +9,7 @@ Use it for demos, simulations, and tests that need a known start date, accelerat
 - Start at any valid `Date` or date string.
 - Run from greater than `0` through `1000` times real time; fractional speeds work.
 - Jump forward with `advanceTime()` and synchronously run due timers.
-- Mock `Date`, timers, Node immediates, browser animation frames, and `performance.now()`.
+- Mock `Date`, timers, Node immediates, browser animation frames, CSS animations/transitions, and `performance.now()`.
 - Restore native globals with `deactivate()`.
 - Optionally share a browser clock between controlled tabs through a Service Worker.
 
@@ -83,6 +83,7 @@ All available APIs are patched by default.
 | `setInterval`, `clearInterval` | Browser and Node.js | Repeats on a fake-time interval. |
 | `setImmediate`, `clearImmediate` | Node.js | Schedules against fake time. |
 | `requestAnimationFrame`, `cancelAnimationFrame` | Browser | Uses fake time; callback timestamps use mocked `performance.now()`. |
+| CSS animations and transitions | Browser | Paused and driven through the Web Animations API using mock time. |
 | `performance.now()` | Where writable | Fake milliseconds elapsed since activation. |
 
 Mocks can be detected or unwrapped using registry symbols:
@@ -132,6 +133,7 @@ timeProvider.activate('2024-01-01T00:00:00Z', 1, undefined, {
   timers: true,
   immediate: true,
   raf: false,
+  animations: true,
   performance: false
 });
 ```
@@ -142,6 +144,7 @@ timeProvider.activate('2024-01-01T00:00:00Z', 1, undefined, {
 | `timers` | Timeout and interval APIs |
 | `immediate` | Node.js immediate APIs |
 | `raf` | Browser animation-frame APIs |
+| `animations` | Browser CSS animations and transitions |
 | `performance` | `performance.now()` |
 | `sync` | Service Worker synchronization |
 
@@ -179,6 +182,17 @@ Timer callbacks still run in the page that registered them; only registrations a
 - Browsers can terminate idle Service Workers. The supplied worker restarts at its configured start date, and pending worker-owned timers do not survive termination.
 - A page may be briefly behind immediately after another tab changes speed or advances time, until it receives the new anchor.
 - `requestAnimationFrame` remains page-local; only its timestamp is shared.
+
+## CSS animations and transitions
+
+In browsers that support the Web Animations API, CSS keyframe animations and CSS transitions are controlled by default. `timeProvider` pauses each effect and advances its `currentTime` from the mock clock, so speed changes and `advanceTime()` affect its visual state as well as JavaScript time.
+
+```js
+timeProvider.activate('2024-01-01T00:00:00Z', 1);
+timeProvider.advanceTime(500); // CSS animations advance 500 ms immediately
+```
+
+Set `{ animations: false }` to leave CSS animations and transitions on the browser’s native timeline.
 
 ## Notes
 

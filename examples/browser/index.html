@@ -24,12 +24,15 @@
 			button[aria-pressed='true'] { background: color-mix(in srgb, currentColor 12%, transparent); font-weight: 600; }
 			button:disabled { opacity: 0.4; cursor: not-allowed; }
 			.clock { font: 600 clamp(1.1rem, 4vw, 1.6rem) ui-monospace, monospace; overflow-x: auto; white-space: nowrap; }
+			.animation-track { height: 0.5rem; margin: 0.9rem 0 0; overflow: hidden; border: 1px solid var(--edge); border-radius: 999px; }
+			.animation-marker { width: 18%; height: 100%; border-radius: inherit; background: currentColor; animation: mock-clock-progress 45s linear infinite; }
 			.row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 			.note { font-size: 0.85rem; color: var(--muted); margin: 0.75rem 0 0; }
 			#status { font-size: 0.85rem; }
 			#log { font: 12px/1.6 ui-monospace, monospace; max-height: 11rem; overflow: auto; margin: 0; padding: 0; list-style: none; }
 			#log li { border-bottom: 1px solid var(--edge); padding: 0.15rem 0; }
 			#log li:last-child { border-bottom: 0; }
+			@keyframes mock-clock-progress { from { transform: translateX(-100%); } to { transform: translateX(560%); } }
 		</style>
 	</head>
 	<body>
@@ -49,8 +52,10 @@
 		<fieldset>
 			<legend>Clock</legend>
 			<div class="clock" id="clock">—</div>
+			<div class="animation-track" aria-label="CSS animation driven by the mock clock"><div class="animation-marker"></div></div>
 			<p class="note">
 				Rendered in <code>requestAnimationFrame</code>, which is patched too — its timestamp comes from the mock clock.
+				The progress marker is a CSS keyframe animation driven by that same clock.
 				<span id="mode-note"></span>
 			</p>
 		</fieldset>

@@ -41,6 +41,11 @@ let driverId = null;
 let nextTickFake = 0;
 let driving = false;
 
+const cssAnimations = new Map();
+let animationDriverId = null;
+let animationDriverUsesRAF = false;
+let animationListenerAttached = false;
+
 function realNow() {
 	return OriginalDate.now();
 }
@@ -262,6 +267,106 @@ function rescheduleDriver() {
 	if (active && !driving) scheduleDriver();
 }
 
+/* CSS animations and transitions have their own browser timeline, independent of
+ * Date and timers. Pause them and update their Web Animations currentTime from
+ * the mock clock. */
+function canControlCssAnimations() {
+	return typeof document !== 'undefined' && typeof document.getAnimations === 'function';
+}
+
+function isCssEffect(animation) {
+	if (typeof CSSAnimation !== 'undefined' && animation instanceof CSSAnimation) return true;
+	if (typeof CSSTransition !== 'undefined' && animation instanceof CSSTransition) return true;
+	return animation && animation.constructor &&
+		(animation.constructor.name === 'CSSAnimation' || animation.constructor.name === 'CSSTransition');
+}
+
+function adoptCssAnimation(animation, fakeTime) {
+	if (!isCssEffect(animation) || cssAnimations.has(animation)) return;
+	const currentTime = Number(animation.currentTime);
+	cssAnimations.set(animation, {
+		fakeTime,
+		currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+		playbackRate: Number.isFinite(animation.playbackRate) ? animation.playbackRate : 1,
+		wasPaused: animation.playState === 'paused',
+		wasFinished: animation.playState === 'finished'
+	});
+	try {
+		animation.pause();
+	} catch {
+		// Idle or detached animations cannot always be paused; retry on the next frame.
+	}
+}
+
+function syncCssAnimations() {
+	if (!active || !patches.animations || !canControlCssAnimations()) return;
+	const fakeTime = now();
+	for (const animation of document.getAnimations({ subtree: true })) adoptCssAnimation(animation, fakeTime);
+	for (const [animation, state] of cssAnimations) {
+		if (animation.playState === 'idle') {
+			cssAnimations.delete(animation);
+			continue;
+		}
+		try {
+			animation.currentTime = state.currentTime + (state.wasPaused ? 0 : (fakeTime - state.fakeTime) * state.playbackRate);
+			if (animation.playState !== 'paused') animation.pause();
+		} catch {
+			cssAnimations.delete(animation);
+		}
+	}
+}
+
+function driveCssAnimations() {
+	animationDriverId = null;
+	syncCssAnimations();
+	startCssAnimationDriver();
+}
+
+function onCssAnimationStart() {
+	syncCssAnimations();
+	startCssAnimationDriver();
+}
+
+function startCssAnimationDriver() {
+	if (!active || !patches.animations || !canControlCssAnimations()) return;
+	if (!animationListenerAttached) {
+		document.addEventListener('animationstart', onCssAnimationStart, true);
+		document.addEventListener('transitionrun', onCssAnimationStart, true);
+		animationListenerAttached = true;
+	}
+	if (animationDriverId !== null || cssAnimations.size === 0) return;
+	if (OriginalRAF) {
+		animationDriverUsesRAF = true;
+		animationDriverId = OriginalRAF.call(globalThis, driveCssAnimations);
+	} else {
+		animationDriverUsesRAF = false;
+		animationDriverId = callSetTimeout(driveCssAnimations, FRAME_FAKE_MS);
+	}
+}
+
+function stopCssAnimationDriver() {
+	if (animationDriverId !== null) {
+		if (animationDriverUsesRAF && OriginalCAF) OriginalCAF.call(globalThis, animationDriverId);
+		else callClearTimeout(animationDriverId);
+	}
+	animationDriverId = null;
+	if (animationListenerAttached) {
+		document.removeEventListener('animationstart', onCssAnimationStart, true);
+		document.removeEventListener('transitionrun', onCssAnimationStart, true);
+		animationListenerAttached = false;
+	}
+	for (const [animation, state] of cssAnimations) {
+		try {
+			animation.playbackRate = state.playbackRate;
+			if (state.wasFinished) animation.finish();
+			else if (!state.wasPaused) animation.play();
+		} catch {
+			// An animation may have been removed from the document while mocked.
+		}
+	}
+	cssAnimations.clear();
+}
+
 function applyPatches() {
 	if (patches.date) {
 		globalThis.Date = MockDate;
@@ -317,13 +422,15 @@ export function activate(setDate, multiplier, tickFunction, options = {}) {
 	anchorReal = realNow();
 	performanceOrigin = anchorFake;
 
-	patches = { date: true, timers: true, immediate: true, raf: true, performance: true, ...patchOptions };
+	patches = { date: true, timers: true, immediate: true, raf: true, performance: true, animations: true, ...patchOptions };
 	syncRole = resolveSyncRole(sync);
 	active = true;
 
 	if (typeof tickFunction === 'function') tickFunctions.set('_main', tickFunction);
 
 	applyPatches();
+	syncCssAnimations();
+	startCssAnimationDriver();
 	startDriver();
 	startSync();
 	if (syncRole === 'client' && tickFunctions.has('_main')) postToHost({ tp: 'tick-register', name: '_main' });
@@ -334,6 +441,7 @@ export function activate(setDate, multiplier, tickFunction, options = {}) {
 export function deactivate() {
 	if (!active) return;
 	stopSync();
+	stopCssAnimationDriver();
 	stopDriver();
 	removePatches();
 	timers.clear();
@@ -369,6 +477,7 @@ export function setSpeed(multiplier) {
 	reanchor();
 	speed = clampSpeed(multiplier);
 	rescheduleDriver();
+	syncCssAnimations();
 	broadcastAnchor();
 	return speed;
 }
@@ -387,6 +496,7 @@ export function advanceTime(ms) {
 	runDue();
 	driving = false;
 	scheduleDriver();
+	syncCssAnimations();
 	return getDate();
 }
 
