@@ -46,6 +46,12 @@ let animationDriverId = null;
 let animationDriverUsesRAF = false;
 let animationListenerAttached = false;
 
+const mediaElements = new Map();
+let mediaDriverId = null;
+let mediaDriverUsesRAF = false;
+let mediaListenerAttached = false;
+const pausesByMock = new WeakSet();
+
 function realNow() {
 	return OriginalDate.now();
 }
@@ -367,6 +373,130 @@ function stopCssAnimationDriver() {
 	cssAnimations.clear();
 }
 
+/* Audio and video use HTMLMediaElement's media timeline rather than Date. Keep
+ * regular, seekable media paused and project the mock clock onto currentTime. */
+function canControlMedia() {
+	return typeof document !== 'undefined' && typeof HTMLMediaElement !== 'undefined';
+}
+
+function adoptMediaElement(media, fakeTime) {
+	if (!(media instanceof HTMLMediaElement) || mediaElements.has(media)) return;
+	const currentTime = Number(media.currentTime);
+	mediaElements.set(media, {
+		fakeTime,
+		currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+		playbackRate: Number.isFinite(media.playbackRate) ? media.playbackRate : 1,
+		wasPaused: media.paused,
+		wasEnded: media.ended
+	});
+	if (!media.paused) {
+		pausesByMock.add(media);
+		media.pause();
+	}
+}
+
+function syncMediaElements() {
+	if (!active || !patches.media || !canControlMedia()) return;
+	const fakeTime = now();
+	for (const media of document.querySelectorAll('audio, video')) adoptMediaElement(media, fakeTime);
+	for (const [media, state] of mediaElements) {
+		if (!media.isConnected) {
+			mediaElements.delete(media);
+			continue;
+		}
+		try {
+			const elapsed = state.wasPaused || state.wasEnded ? 0 : (fakeTime - state.fakeTime) / 1000;
+			media.currentTime = state.currentTime + elapsed * state.playbackRate;
+			if (!media.paused) {
+				pausesByMock.add(media);
+				media.pause();
+			}
+		} catch {
+			mediaElements.delete(media);
+		}
+	}
+}
+
+function driveMedia() {
+	mediaDriverId = null;
+	syncMediaElements();
+	startMediaDriver();
+}
+
+function onMediaPlay(event) {
+	if (!active || !patches.media || !canControlMedia()) return;
+	const media = event.target;
+	adoptMediaElement(media, now());
+	const state = mediaElements.get(media);
+	if (state) {
+		state.currentTime = Number.isFinite(media.currentTime) ? media.currentTime : state.currentTime;
+		state.fakeTime = now();
+		state.wasPaused = false;
+		state.wasEnded = false;
+	}
+	syncMediaElements();
+	startMediaDriver();
+}
+
+function onMediaPause(event) {
+	if (pausesByMock.has(event.target)) {
+		pausesByMock.delete(event.target);
+		return;
+	}
+	if (!active || !patches.media) return;
+	const state = mediaElements.get(event.target);
+	if (!state) return;
+	state.currentTime = Number.isFinite(event.target.currentTime) ? event.target.currentTime : state.currentTime;
+	state.fakeTime = now();
+	state.wasPaused = true;
+}
+
+function onMediaMetadata() {
+	syncMediaElements();
+	startMediaDriver();
+}
+
+function startMediaDriver() {
+	if (!active || !patches.media || !canControlMedia()) return;
+	if (!mediaListenerAttached) {
+		document.addEventListener('play', onMediaPlay, true);
+		document.addEventListener('pause', onMediaPause, true);
+		document.addEventListener('loadedmetadata', onMediaMetadata, true);
+		mediaListenerAttached = true;
+	}
+	if (mediaDriverId !== null || ![...mediaElements.values()].some((state) => !state.wasPaused && !state.wasEnded)) return;
+	if (OriginalRAF) {
+		mediaDriverUsesRAF = true;
+		mediaDriverId = OriginalRAF.call(globalThis, driveMedia);
+	} else {
+		mediaDriverUsesRAF = false;
+		mediaDriverId = callSetTimeout(driveMedia, FRAME_FAKE_MS);
+	}
+}
+
+function stopMediaDriver() {
+	if (mediaDriverId !== null) {
+		if (mediaDriverUsesRAF && OriginalCAF) OriginalCAF.call(globalThis, mediaDriverId);
+		else callClearTimeout(mediaDriverId);
+	}
+	mediaDriverId = null;
+	if (mediaListenerAttached) {
+		document.removeEventListener('play', onMediaPlay, true);
+		document.removeEventListener('pause', onMediaPause, true);
+		document.removeEventListener('loadedmetadata', onMediaMetadata, true);
+		mediaListenerAttached = false;
+	}
+	for (const [media, state] of mediaElements) {
+		try {
+			media.playbackRate = state.playbackRate;
+			if (!state.wasPaused && !state.wasEnded) media.play().catch(() => {});
+		} catch {
+			// Playback can be denied by browser autoplay policy or a detached element.
+		}
+	}
+	mediaElements.clear();
+}
+
 function applyPatches() {
 	if (patches.date) {
 		globalThis.Date = MockDate;
@@ -422,7 +552,7 @@ export function activate(setDate, multiplier, tickFunction, options = {}) {
 	anchorReal = realNow();
 	performanceOrigin = anchorFake;
 
-	patches = { date: true, timers: true, immediate: true, raf: true, performance: true, animations: true, ...patchOptions };
+	patches = { date: true, timers: true, immediate: true, raf: true, performance: true, animations: true, media: true, ...patchOptions };
 	syncRole = resolveSyncRole(sync);
 	active = true;
 
@@ -431,6 +561,8 @@ export function activate(setDate, multiplier, tickFunction, options = {}) {
 	applyPatches();
 	syncCssAnimations();
 	startCssAnimationDriver();
+	syncMediaElements();
+	startMediaDriver();
 	startDriver();
 	startSync();
 	if (syncRole === 'client' && tickFunctions.has('_main')) postToHost({ tp: 'tick-register', name: '_main' });
@@ -442,6 +574,7 @@ export function deactivate() {
 	if (!active) return;
 	stopSync();
 	stopCssAnimationDriver();
+	stopMediaDriver();
 	stopDriver();
 	removePatches();
 	timers.clear();
@@ -478,6 +611,7 @@ export function setSpeed(multiplier) {
 	speed = clampSpeed(multiplier);
 	rescheduleDriver();
 	syncCssAnimations();
+	syncMediaElements();
 	broadcastAnchor();
 	return speed;
 }
@@ -497,6 +631,7 @@ export function advanceTime(ms) {
 	driving = false;
 	scheduleDriver();
 	syncCssAnimations();
+	syncMediaElements();
 	return getDate();
 }
 

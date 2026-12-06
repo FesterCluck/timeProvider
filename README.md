@@ -9,7 +9,7 @@ Use it for demos, simulations, and tests that need a known start date, accelerat
 - Start at any valid `Date` or date string.
 - Run from greater than `0` through `1000` times real time; fractional speeds work.
 - Jump forward with `advanceTime()` and synchronously run due timers.
-- Mock `Date`, timers, Node immediates, browser animation frames, CSS animations/transitions, and `performance.now()`.
+- Mock `Date`, timers, Node immediates, browser animation frames, CSS animations/transitions, HTML media, and `performance.now()`.
 - Restore native globals with `deactivate()`.
 - Optionally share a browser clock between controlled tabs through a Service Worker.
 
@@ -84,6 +84,7 @@ All available APIs are patched by default.
 | `setImmediate`, `clearImmediate` | Node.js | Schedules against fake time. |
 | `requestAnimationFrame`, `cancelAnimationFrame` | Browser | Uses fake time; callback timestamps use mocked `performance.now()`. |
 | CSS animations and transitions | Browser | Paused and driven through the Web Animations API using mock time. |
+| `<audio>` and `<video>` | Browser | Paused and seeked through `currentTime` using mock time. |
 | `performance.now()` | Where writable | Fake milliseconds elapsed since activation. |
 
 Mocks can be detected or unwrapped using registry symbols:
@@ -134,6 +135,7 @@ timeProvider.activate('2024-01-01T00:00:00Z', 1, undefined, {
   immediate: true,
   raf: false,
   animations: true,
+  media: true,
   performance: false
 });
 ```
@@ -145,6 +147,7 @@ timeProvider.activate('2024-01-01T00:00:00Z', 1, undefined, {
 | `immediate` | Node.js immediate APIs |
 | `raf` | Browser animation-frame APIs |
 | `animations` | Browser CSS animations and transitions |
+| `media` | Browser `<audio>` and `<video>` elements |
 | `performance` | `performance.now()` |
 | `sync` | Service Worker synchronization |
 
@@ -193,6 +196,18 @@ timeProvider.advanceTime(500); // CSS animations advance 500 ms immediately
 ```
 
 Set `{ animations: false }` to leave CSS animations and transitions on the browser’s native timeline.
+
+## HTML media
+
+Regular `<audio>` and `<video>` elements are controlled by default. While the mock is active, media is paused and its `currentTime` is projected from mock time. This keeps video frames and media time deterministic when the clock speed changes or when `advanceTime()` jumps forward.
+
+```js
+timeProvider.activate('2024-01-01T00:00:00Z');
+video.play();
+timeProvider.advanceTime(10_000); // the video seeks ten mock seconds forward
+```
+
+Set `{ media: false }` to leave media on its native timeline. The controller is intended for regular, seekable media; live streams, DRM-protected media, buffering behavior, and Web Audio API graphs are outside its scope. Audio remains paused while mock-controlled, so this mode is designed for deterministic media state and video rendering rather than audible accelerated playback.
 
 ## Notes
 
